@@ -1,0 +1,13 @@
+.bsp/
+Info.plist
+StandByMusic.xcodeproj/
+xtool.yml
+xtool/
+build/
+Payload/
+StandByMusic.ipa
+/build-artifact-*/
+/release-artifact-*/
+*.ipa
+*.mobileprovision
+*.xcarchive/

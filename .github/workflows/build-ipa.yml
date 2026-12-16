@@ -1,0 +1,220 @@
+name: Build unsigned iOS IPA
+
+on:
+  push:
+    branches:
+      - main
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Select stable Xcode
+        run: |
+          set -euo pipefail
+          installed_xcodes="$(ls -d /Applications/Xcode_*.app 2>/dev/null || true)"
+          echo "Installed Xcodes:"
+          if [[ -n "$installed_xcodes" ]]; then
+            printf '%s\n' "$installed_xcodes"
+          fi
+
+          stable_xcodes=""
+          while IFS= read -r xcode_path; do
+            [[ -n "$xcode_path" ]] || continue
+            folder_name="${xcode_path##*/}"
+            lowercase_name="$(printf '%s' "$folder_name" | tr '[:upper:]' '[:lower:]')"
+            if [[ "$lowercase_name" != *beta* && "$lowercase_name" != *rc* && "$lowercase_name" != *release_candidate* ]]; then
+              stable_xcodes+="$xcode_path"$'\n'
+            fi
+          done <<< "$installed_xcodes"
+
+          if [[ -z "$stable_xcodes" ]]; then
+            echo "::error::No stable Xcode installation found in /Applications/Xcode_*.app"
+            exit 1
+          fi
+
+          selected_xcode="$(python3 -c 'import os, re, sys; paths = [p for p in sys.argv[1].splitlines() if p]; version = lambda p: tuple(int(v) for v in re.search(r"Xcode_(\d+(?:\.\d+)*)", os.path.basename(p)).group(1).split(".")); print(max(paths, key=version))' "$stable_xcodes")"
+          echo "Selected stable Xcode: $selected_xcode"
+          sudo xcode-select -s "$selected_xcode/Contents/Developer"
+          xcodebuild -version
+          xcrun --sdk iphoneos --show-sdk-version
+          ld -v 2>&1 || xcrun ld -version_details
+
+      - name: Install XcodeGen
+        run: brew install xcodegen
+
+      - name: Generate Xcode project
+        run: xcodegen generate
+
+      - name: Build unsigned app
+        run: xcodebuild -project StandByMusic.xcodeproj -scheme StandByMusic -configuration Release -sdk iphoneos -destination 'generic/platform=iOS' -derivedDataPath build CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO CODE_SIGN_IDENTITY="" STRIP_INSTALLED_PRODUCT=NO COPY_PHASE_STRIP=NO build
+
+      - name: Check Mach-O alignment
+        id: alignment
+        continue-on-error: true
+        run: |
+          set -uo pipefail
+          app_path="build/Build/Products/Release-iphoneos/StandByMusic.app"
+          main_binary="$app_path/StandByMusic"
+
+          check_binary_alignment() {
+            local binary="$1"
+            local stroff
+            local symoff
+            stroff="$(otool -l "$binary" | awk '/cmd LC_SYMTAB/{f=1} f && /stroff/{print $2; exit}')"
+            symoff="$(otool -l "$binary" | awk '/cmd LC_SYMTAB/{f=1} f && /symoff/{print $2; exit}')"
+            echo "$binary: stroff=${stroff:-missing} symoff=${symoff:-missing}"
+            if [[ ! "$stroff" =~ ^[0-9]+$ ]]; then
+              echo "::error::Could not read LC_SYMTAB stroff from $binary"
+              return 1
+            fi
+            if (( stroff % 8 != 0 )); then
+              echo "::error::Misaligned LINKEDIT string pool: $binary stroff=$stroff (expected 8-byte alignment)"
+              return 1
+            fi
+            echo "$binary aligned: PASS (stroff=$stroff)"
+          }
+
+          check_app_alignment() {
+            local failed=0
+            if ! check_binary_alignment "$main_binary"; then
+              failed=1
+            fi
+            while IFS= read -r -d '' candidate; do
+              if file -b "$candidate" | grep -q 'Mach-O'; then
+                if ! check_binary_alignment "$candidate"; then
+                  failed=1
+                fi
+              fi
+            done < <(find "$app_path" -type f \( -name '*.dylib' -o -path '*.framework/*' \) -print0)
+            return "$failed"
+          }
+
+          check_app_alignment
+
+      - name: Rebuild with classic linker if alignment check fails
+        if: steps.alignment.outcome == 'failure'
+        run: |
+          set -euo pipefail
+          rm -rf build
+          if ! xcodebuild -project StandByMusic.xcodeproj -scheme StandByMusic -configuration Release -sdk iphoneos -destination 'generic/platform=iOS' -derivedDataPath build CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO CODE_SIGN_IDENTITY="" STRIP_INSTALLED_PRODUCT=NO COPY_PHASE_STRIP=NO OTHER_LDFLAGS="-Wl,-ld_classic" build; then
+            echo "::error::Classic-linker rebuild failed. Toolchain versions follow."
+            xcodebuild -version
+            xcrun --sdk iphoneos --show-sdk-version
+            ld -v 2>&1 || xcrun ld -version_details
+            exit 1
+          fi
+
+          app_path="build/Build/Products/Release-iphoneos/StandByMusic.app"
+          main_binary="$app_path/StandByMusic"
+          check_binary_alignment() {
+            local binary="$1"
+            local stroff
+            local symoff
+            stroff="$(otool -l "$binary" | awk '/cmd LC_SYMTAB/{f=1} f && /stroff/{print $2; exit}')"
+            symoff="$(otool -l "$binary" | awk '/cmd LC_SYMTAB/{f=1} f && /symoff/{print $2; exit}')"
+            echo "$binary: stroff=${stroff:-missing} symoff=${symoff:-missing}"
+            if [[ ! "$stroff" =~ ^[0-9]+$ ]]; then
+              echo "::error::Could not read LC_SYMTAB stroff from $binary"
+              return 1
+            fi
+            if (( stroff % 8 != 0 )); then
+              echo "::error::Misaligned LINKEDIT string pool: $binary stroff=$stroff (expected 8-byte alignment)"
+              return 1
+            fi
+            echo "$binary aligned: PASS (stroff=$stroff)"
+          }
+          check_app_alignment() {
+            local failed=0
+            if ! check_binary_alignment "$main_binary"; then
+              failed=1
+            fi
+            while IFS= read -r -d '' candidate; do
+              if file -b "$candidate" | grep -q 'Mach-O'; then
+                if ! check_binary_alignment "$candidate"; then
+                  failed=1
+                fi
+              fi
+            done < <(find "$app_path" -type f \( -name '*.dylib' -o -path '*.framework/*' \) -print0)
+            return "$failed"
+          }
+
+          if ! check_app_alignment; then
+            echo "::error::Mach-O alignment check still fails after the classic-linker rebuild."
+            echo "Toolchain versions for diagnosis:"
+            xcodebuild -version
+            xcrun --sdk iphoneos --show-sdk-version
+            ld -v 2>&1 || xcrun ld -version_details
+            exit 1
+          fi
+
+      - name: Package IPA
+        run: |
+          mkdir -p Payload
+          cp -R build/Build/Products/Release-iphoneos/StandByMusic.app Payload/
+          zip -qry StandByMusic.ipa Payload
+
+      - name: Verify IPA Mach-O alignment
+        run: |
+          set -euo pipefail
+          verify_dir="$(mktemp -d)"
+          trap 'rm -rf "$verify_dir"' EXIT
+          unzip -q StandByMusic.ipa -d "$verify_dir"
+          app_path="$verify_dir/Payload/StandByMusic.app"
+          main_binary="$app_path/StandByMusic"
+
+          check_binary_alignment() {
+            local binary="$1"
+            local stroff
+            local symoff
+            stroff="$(otool -l "$binary" | awk '/cmd LC_SYMTAB/{f=1} f && /stroff/{print $2; exit}')"
+            symoff="$(otool -l "$binary" | awk '/cmd LC_SYMTAB/{f=1} f && /symoff/{print $2; exit}')"
+            echo "$binary: stroff=${stroff:-missing} symoff=${symoff:-missing}"
+            if [[ ! "$stroff" =~ ^[0-9]+$ ]]; then
+              echo "::error::Could not read LC_SYMTAB stroff from $binary in the IPA"
+              return 1
+            fi
+            if (( stroff % 8 != 0 )); then
+              echo "::error::Misaligned LINKEDIT string pool in the IPA: $binary stroff=$stroff (expected 8-byte alignment)"
+              return 1
+            fi
+            echo "$binary aligned: PASS (stroff=$stroff)"
+          }
+          check_app_alignment() {
+            local failed=0
+            if ! check_binary_alignment "$main_binary"; then
+              failed=1
+            fi
+            while IFS= read -r -d '' candidate; do
+              if file -b "$candidate" | grep -q 'Mach-O'; then
+                if ! check_binary_alignment "$candidate"; then
+                  failed=1
+                fi
+              fi
+            done < <(find "$app_path" -type f \( -name '*.dylib' -o -path '*.framework/*' \) -print0)
+            return "$failed"
+          }
+          check_app_alignment
+
+      - name: Verify IPA and app metadata
+        run: |
+          set -euo pipefail
+          unzip -l StandByMusic.ipa > ipa-contents.txt
+          grep -F 'Payload/StandByMusic.app/Info.plist' ipa-contents.txt
+          grep -F 'Payload/StandByMusic.app/StandByMusic' ipa-contents.txt
+          mkdir -p ipa-verify
+          unzip -q StandByMusic.ipa -d ipa-verify
+          plist_path="ipa-verify/Payload/StandByMusic.app/Info.plist"
+          plutil -p "$plist_path"
+          bundle_id=$(/usr/libexec/PlistBuddy -c 'Print :CFBundleIdentifier' "$plist_path")
+          test "$bundle_id" = "com.abel.standbymusic"
+          url_scheme=$(/usr/libexec/PlistBuddy -c 'Print :CFBundleURLTypes:0:CFBundleURLSchemes:0' "$plist_path")
+          test "$url_scheme" = "standbymusic"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: StandByMusic-ipa
+          path: StandByMusic.ipa
